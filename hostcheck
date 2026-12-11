@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# hostcheck - hosts-file auditor.
+# Usage:
+#   hostcheck [--strict] [file]    audit a file (or stdin)
+#   hostcheck mcp
+# Reports duplicate hostnames (a name mapped more than once in one
+# address family),
+# duplicate IPs (an address on more than one line, with its names),
+# invalid lines (bad IPv4/IPv6 address, missing or malformed
+# hostname) with line numbers, and dual-family names (the same name
+# on both IPv4 and IPv6, worth checking is intended). Comments and
+# blank lines are skipped. --strict exits 1 when duplicates or
+# invalid lines exist. Read-only. Dependencies: bash, awk, sort;
+# jq only for mcp mode.
+set -u
+export LC_ALL=C
+PROG=hostcheck
+usage() {
+  cat >&2 <<'EOF'
+hostcheck - hosts-file auditor
+Usage:
+  hostcheck [--strict] [file]  Audit a file, or stdin.
+  hostcheck mcp                Serve the hosts_audit tool over MCP stdio.
+  hostcheck --help
+EOF
+}
+parse() {
+  awk '
+    function is_v4(s,   n,p,i) {
+      n = split(s, p, "."); if (n != 4) return 0
+      for (i = 1; i <= 4; i++) { if (p[i] !~ /^[0-9]+$/ || length(p[i]) > 3 || p[i] + 0 > 255) return 0 }
+      return 1
+    }
+    function is_v6(s,   t,n,p,i,groups,dbl,last) {
+      if (s !~ /:/) return 0
+      t = s; dbl = gsub(/::/, "::", t); if (dbl > 1) return 0
+      if (s ~ /:::/) return 0
+      groups = 0; n = split(s, p, ":")
+      for (i = 1; i <= n; i++) {
+        if (p[i] == "") continue
+        if (p[i] ~ /\./) { if (i != n || !is_v4(p[i])) return 0; groups += 2; continue }
+        if (p[i] !~ /^[0-9A-Fa-f]+$/ || length(p[i]) > 4) return 0
+        groups++
+      }
+      if (dbl == 1) return groups <= 7
+      if (substr(s,1,1) == ":" || substr(s,length(s),1) == ":") return 0
+      return groups == 8
+    }
+    function is_host(s,   n,p,i) {
+      if (length(s) > 253 || s ~ /^\./ || s ~ /\.\./) return 0
+      sub(/\.$/, "", s); n = split(s, p, ".")
+      for (i = 1; i <= n; i++) {
+        if (length(p[i]) < 1 || length(p[i]) > 63) return 0
+        if (p[i] !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/) return 0
+      }
+      return 1
+    }
+    {
+      line = $0; sub(/\r$/,"",line)
+      h = index(line, "#"); if (h) line = substr(line, 1, h - 1)
+      nf = split(line, f, /[ \t]+/)
+      # split with leading space yields an empty first field; compact
+      m = 0; for (i = 1; i <= nf; i++) if (f[i] != "") g[++m] = f[i]
+      if (m == 0) next
+      total++
+      ip = g[1]
+      if (is_v4(ip)) fam = "ipv4"
+      else if (is_v6(ip)) fam = "ipv6"
+      else { printf "INVALID\t%d\tbad address: %s\n", NR, ip; next }
+      if (m < 2) { printf "INVALID\t%d\tno hostname for %s\n", NR, ip; next }
+      bad = 0
+      for (i = 2; i <= m; i++) if (!is_host(g[i])) { printf "INVALID\t%d\tbad hostname: %s\n", NR, g[i]; bad = 1 }
+      if (bad) next
+      valid++
+      printf "LINEIP\t%s\t%d\n", ip, NR
+      for (i = 2; i <= m; i++) { name = tolower(g[i]); sub(/\.$/,"",name); printf "MAP\t%s\t%s\t%s\n", name, ip, fam }
+    }
+    END { printf "META\t%d\t%d\n", total + 0, valid + 0 }' "$@"
+}
+audit() {
+  local dir; dir=$(mktemp -d "${TMPDIR:-/tmp}/hostcheck.XXXXXX") || return 1
+  parse "$@" > "$dir/facts"
+  awk -F '\t' '$1=="MAP"' "$dir/facts" | sort -t "$(printf '\t')" -k2,2 -k3,3 > "$dir/byname"
+  awk -F '\t' '$1=="MAP"' "$dir/facts" | sort -t "$(printf '\t')" -k3,3 -k2,2 > "$dir/byip"
+  awk -F '\t' '$1=="LINEIP"' "$dir/facts" | sort -t "$(printf '\t')" -k2,2 -k3,3n > "$dir/lineip"
+  awk -F '\t' '$1=="INVALID"' "$dir/facts" > "$dir/invalid"
+  # Duplicate names and dual-family names, input sorted by name.
+  awk -F '\t' '
+    function flush() {
+      if (name == "") return
+      if (v4 > 1 || v6 > 1) printf "DUP\t  %s: %d mappings (%s)\n", name, count, ips
+      if (v4 && v6) printf "DUAL\t  %s: ipv4 and ipv6\n", name
+    }
+    $2 != name { flush(); name = $2; count = 0; ips = ""; last = ""; v4 = 0; v6 = 0 }
+    { count++; if ($3 != last) { ips = ips (ips ? ", " : "") $3; last = $3 }
+      if ($4 == "ipv4") v4++; else v6++ }
+    END { flush() }' "$dir/byname" > "$dir/names"
+  # IPs on more than one line, with their distinct names.
+  awk -F '\t' '
+    FNR == NR { lines[$2]++; next }
+    { if (!seen[$3 SUBSEP $2]++) names[$3] = names[$3] (names[$3] ? ", " : "") $2
+      if (!listed[$3]++) order[++n] = $3 }
+    END { for (i = 1; i <= n; i++) if (lines[order[i]] > 1)
+      printf "  %s: %d lines (%s)\n", order[i], lines[order[i]], names[order[i]] }' \
+    "$dir/lineip" "$dir/byip" > "$dir/dupips"
+  local total valid ndup ndual nips ninv nhosts
+  total=$(awk -F '\t' '$1=="META"{print $2}' "$dir/facts")
+  valid=$(awk -F '\t' '$1=="META"{print $3}' "$dir/facts")
+  nhosts=$(cut -f2 "$dir/byname" | sort -u | grep -c . || true)
+  ndup=$(grep -c '^DUP' "$dir/names" || true)
+  ndual=$(grep -c '^DUAL' "$dir/names" || true)
+  nips=$(grep -c . "$dir/dupips" || true)
+  ninv=$(grep -c . "$dir/invalid" || true)
+  printf 'entry_lines: %s\nvalid_lines: %s\nhostnames: %s\n' "$total" "$valid" "$nhosts"
+  printf 'duplicate_hostnames: %s\n' "$ndup"; awk -F '\t' '$1=="DUP"{print $2}' "$dir/names"
+  printf 'duplicate_ips: %s\n' "$nips"; cat "$dir/dupips"
+  printf 'invalid_lines: %s\n' "$ninv"; awk -F '\t' '{printf "  line %s: %s\n", $2, $3}' "$dir/invalid"
+  printf 'dual_family: %s\n' "$ndual"; awk -F '\t' '$1=="DUAL"{print $2}' "$dir/names"
+  printf 'issues: %s\n' "$((ndup + nips + ninv))"
+  rm -rf "$dir"
+  AUDIT_ISSUES=$((ndup + nips + ninv))
+}
+mcp_respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+serve_mcp() {
+  command -v jq >/dev/null 2>&1 || { echo "$PROG: mcp mode needs jq" >&2; return 1; }
+  local line id method
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    method=$(printf '%s' "$line" | jq -r '.method // ""' 2>/dev/null) || continue
+    id=$(printf '%s' "$line" | jq -c '.id // null' 2>/dev/null)
+    case "$method" in
+      initialize) mcp_respond "$id" '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"hostcheck","version":"0.1.0"}}' ;;
+      notifications/*) : ;;
+      ping) mcp_respond "$id" '{}' ;;
+      tools/list) mcp_respond "$id" '{"tools":[{"name":"hosts_audit","description":"Audit hosts-format text or a file: duplicate hostnames, duplicate IPs, invalid lines with line numbers, dual IPv4/IPv6 names.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string"}},"required":[]}}]}' ;;
+      tools/call)
+        local name text path out iserr=false
+        name=$(printf '%s' "$line" | jq -r '.params.name // ""')
+        if [ "$name" != "hosts_audit" ]; then printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown tool"}}\n' "$id"; continue; fi
+        text=$(printf '%s' "$line" | jq -r '.params.arguments.text // ""')
+        path=$(printf '%s' "$line" | jq -r '.params.arguments.path // ""')
+        if [ -n "$text" ]; then out=$(printf '%s' "$text" | audit)
+        elif [ -n "$path" ] && [ -f "$path" ]; then out=$(audit "$path")
+        elif [ -n "$path" ]; then out="no such file: $path"; iserr=true
+        else out="hosts_audit needs a text or path argument"; iserr=true; fi
+        jq -cn --arg i "$id" --arg text "$out" --argjson e "$iserr" '{jsonrpc:"2.0",id:($i|fromjson),result:{content:[{type:"text",text:$text}],isError:$e}}'
+        ;;
+      *) [ "$id" != "null" ] && printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
+    esac
+  done
+}
+main() {
+  local strict=0 file=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      mcp) serve_mcp; return $? ;;
+      --strict) strict=1; shift ;;
+      -h|--help) usage; return 0 ;;
+      --) shift ;;
+      -) file="/dev/stdin"; shift ;;
+      -*) echo "$PROG: unknown option: $1" >&2; return 2 ;;
+      *) [ -n "$file" ] && { echo "$PROG: one file only" >&2; return 2; }; file=$1; shift ;;
+    esac
+  done
+  AUDIT_ISSUES=0
+  if [ -n "$file" ]; then
+    [ -f "$file" ] || [ "$file" = "/dev/stdin" ] || { echo "$PROG: no such file: $file" >&2; return 1; }
+    audit "$file"
+  else audit; fi
+  [ "$strict" = 1 ] && [ "$AUDIT_ISSUES" -gt 0 ] && return 1
+  return 0
+}
+main "$@"

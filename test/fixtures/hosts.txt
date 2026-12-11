@@ -1,0 +1,12 @@
+# sample hosts
+127.0.0.1 localhost
+::1 localhost ip6-localhost
+192.168.1.10 printer.local printer
+192.168.1.10 scanner.local
+192.168.1.11 printer.local
+999.1.1.1 broken.local
+10.0.0.5
+10.0.0.6 -bad-host
+2001:db8::1 v6.local  # inline comment
+fe80::1ff:fe23:4567:890a link.local
+1:2:3:4:5:6:7:8:9 toomany.local
